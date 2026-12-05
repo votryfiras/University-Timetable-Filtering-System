@@ -1847,7 +1847,7 @@ function renderPrefsTab() {
    the menus, headings and footers around it are ignored. Nothing here touches the page: these are plain functions, so they can be tested alone.
      importExtract(text)  ->  { ok, format, formatName, confidence, sections, groups, warnings }   (or { ok:false, reason })
    A "section" is one row of the class list: one CRN with its days, time, instructor and room.
-   Formats: "banner"  = the Ellucian Banner "Browse Courses" list (e.g. University of Sharjah), the format this was written against;
+   Layouts: one parser per university (see IMPORT_PROVIDERS): Sharjah University (glued cells) and Ajman University (tab-separated cells), both Ellucian Banner "Browse Courses" pages;
             "generic" = a best-effort reader for other layouts (looks for days + a time range + a CRN / course code); always flagged as low confidence.
    ====================================================================================================================================== */
 
@@ -1915,11 +1915,11 @@ const importSectionBase = s => { const m = String(s || '').match(/^(\d+)/); retu
 
 /* ---------------------------------------------------------------- Banner "Browse Courses" list ---------------------------------------------------------------- */
 function importBannerHeader(text) {
-  const out = { desc: '', numLen: 0, expected: 0, pages: 0 };
+  const out = { desc: '', numLen: 0, expected: 0, page: 0, pages: 0 };
   const h = text.match(/Subject and Course Number:[ \t]*(\S+)[ \t]+([^\n]+)/i);
   if (h) { const desc = h[2].trim(), sc = (desc.match(/^\d+/) || [''])[0]; if (sc && h[1].startsWith(sc) && h[1].length > sc.length) { out.desc = desc; out.numLen = h[1].length - sc.length; } }
   const c = text.match(/(\d+)\s+Classes?\b/i) || text.match(/Records:\s*(\d+)/i); if (c) out.expected = Number(c[1]);
-  const p = text.match(/Page\s*(?:\d+\s*)?of\s*(\d+)/i); if (p) out.pages = Number(p[1]);
+  const p = text.match(/Page\s*(?:(\d+)\s*)?of\s*(\d+)/i); if (p) { out.page = Number(p[1] || 0); out.pages = Number(p[2]); }
   return out;
 }
 
@@ -1975,12 +1975,17 @@ function importParseBanner(text) {
     const subjectCode = (sec.subject.match(/^\d+/) || [''])[0] || (sec.subject.match(/^[A-Z]{2,5}\b/) || [''])[0] || sec.subject.replace(/[^A-Za-z]/g, '').slice(0, 4).toUpperCase();
     sections.push({ ...sec, kind: importKind(sec.scheduleType, sec.section, sec.hours), courseCode: subjectCode + sec.courseNumber, subjectCode });
   });
+  const warnings = importPagingWarnings(hdr, sections.length, repeated);
+  return { format: 'banner', formatName: 'Sharjah University course search', confidence: 'high', sections, warnings };
+}
+// The same two notices for every Banner page: classes pasted twice, and a paste that holds only some of the classes.
+function importPagingWarnings(hdr, found, repeated) {
   const warnings = [];
   if (repeated) warnings.push(`${repeated} class${repeated === 1 ? ' was' : 'es were'} pasted more than once; the repeats were ignored.`);
-  if (hdr.expected && sections.length < hdr.expected)
-    warnings.push(`The page says ${hdr.expected} classes, but only ${sections.length} were in the pasted text` + (hdr.pages > 1 ? ` (it shows page 1 of ${hdr.pages}).` : '.') +
+  if (hdr.expected && found < hdr.expected)
+    warnings.push(`The page says ${hdr.expected} classes, but only ${found} were in the pasted text` + (hdr.pages > 1 ? ` (it shows page ${hdr.page || 1} of ${hdr.pages}).` : '.') +
       ` Open the next page of results, press Ctrl+A, copy and paste again — new classes are added to the same course. Or set “Per Page” to 50 first so everything fits on one page.`);
-  return { format: 'banner', formatName: 'Banner course search (e.g. University of Sharjah)', confidence: 'high', sections, warnings };
+  return warnings;
 }
 
 /* ---------------------------------------------------------------- generic best-effort reader ---------------------------------------------------------------- */
@@ -2063,11 +2068,67 @@ function importGroupCourses(sections) {
   });
 }
 
+/* ---------------------------------------------------------------- Ajman University: Banner "Browse Courses" with tab-separated cells ----------------------------------------------------------------
+   Every class is a title line, then ONE line of tab-separated cells:   <type> <subject> <course no.> <section> <hours> <CRN> <term> <instructor>
+   followed by its days ("Monday,Wednesday" and a row of S M T W T F S letters), a time line that also carries the building
+   ("09:30 AM - 10:29 AM Type: On-Campus Building: J2 - Both Room: None ..."), then "<campus> <n> of <m> seats remain." and "LINKED".
+   The page never says which lecture a lab or tutorial is linked to (that is behind its "View Linked" button), so none is guessed. */
+function importAjmanCells(line) {
+  if (line.indexOf('\t') < 0) return null;
+  const c = line.split('\t').map(x => x.trim());
+  if (c.length < 7 || !/^\d{5}$/.test(c[5]) || !c[2] || !c[3] || !/^[\d.]*$/.test(c[4]) || !c[6]) return null;
+  return c;
+}
+function importAjmanHeader(text) {
+  const h = importBannerHeader(text);   // class count and "Page 1 of 4" are laid out the same way on every Banner page
+  const m = text.match(/Subject and Course Number:[ \t]*([A-Za-z]{2,6})(\d{3,4}[A-Za-z]?)[ \t]+([^\n]+)/i);
+  h.letters = m ? m[1].toUpperCase() : ''; h.subjectName = m ? m[3].trim() : '';
+  return h;
+}
+function importAjmanRow(title, cells, lines, hdr) {
+  const [scheduleType, subject, courseNumber, section, hours, crn, , instructorCell] = cells;
+  const timeIdx = []; lines.forEach((l, i) => { if (importParseTimeRange(l)) timeIdx.push(i); });
+  const meetings = [], kinds = [];
+  timeIdx.forEach((ti, k) => {
+    const t = importParseTimeRange(lines[ti]), prev = k ? timeIdx[k - 1] : -1;
+    const days = importParseDays(lines.slice(prev + 1, ti).join(' ')), kv = importKV(lines[ti]);
+    if (/exam/i.test(kv.Type || '')) return;
+    const none = v => (/^none$/i.test(v || '') ? '' : (v || ''));
+    kinds.push(kv.Type || '');
+    meetings.push({ days, start: t.start, end: t.end, building: none(kv.Building), room: none(kv.Room) });
+  });
+  const joined = lines.join('\n'), seatLine = lines.find((l, i) => (timeIdx.length ? i > timeIdx[timeIdx.length - 1] : true) && /\d+\s+of\s+\d+\s+seats\s+remain/i.test(l)) || '';
+  const sm = joined.match(/(\d+)\s+of\s+(\d+)\s+seats\s+remain/i), wm = joined.match(/(\d+)\s+of\s+(\d+)\s+waitlist\s+seats\s+remain/i);
+  const campus = seatLine.split('\t')[0].replace(/(?:FULL:\s*)?\d+\s+of\s+\d+\s+(?:waitlist\s+)?seats\s+remain\.?.*$/i, '').trim();
+  return { crn, title, subject, courseNumber, section, hours, scheduleType, instructor: importInstructor(instructorCell), meetings, campus,
+    seats: sm ? { remaining: Number(sm[1]), capacity: Number(sm[2]), full: Number(sm[1]) === 0 } : null,
+    waitlistOnly: /reserved for waitlisted only/i.test(joined), waitlist: wm ? { remaining: Number(wm[1]), capacity: Number(wm[2]) } : null,
+    mode: importIsOnline([campus, scheduleType, ...kinds].join(' ')) ? 'remote' : 'traditional' };
+}
+function importParseAjman(text) {
+  const lines = text.split('\n'), starts = [];
+  lines.forEach((l, i) => { if (importAjmanCells(l)) starts.push(i); });
+  if (!starts.length) return null;
+  const hdr = importAjmanHeader(text), sections = [], seen = new Set(); let repeated = 0;
+  starts.forEach((s, k) => {
+    let rowLines = lines.slice(s + 1, k + 1 < starts.length ? Math.max(starts[k + 1] - 1, s + 1) : lines.length);   // the next class starts with its own title line
+    const cut = rowLines.findIndex(l => /^\s*(Page\s*$|Per Page\b|Records:)/i.test(l)); if (cut >= 0) rowLines = rowLines.slice(0, cut);
+    const sec = importAjmanRow((lines[s - 1] || '').trim(), importAjmanCells(lines[s]), rowLines, hdr);
+    if (seen.has(sec.crn)) { repeated++; return; } seen.add(sec.crn);
+    // the course code's letters ("INT") only appear in the search heading; rows say "Information Technology"
+    const sameSubject = hdr.letters && norm(sec.subject).replace(/\s+/g, ' ') === norm(hdr.subjectName).replace(/\s+/g, ' ');
+    const subjectCode = sameSubject ? hdr.letters : sec.subject.replace(/[^A-Za-z]/g, '').slice(0, 4).toUpperCase();
+    sections.push({ ...sec, kind: importKind(sec.scheduleType, sec.section, sec.hours), courseCode: subjectCode + sec.courseNumber, subjectCode });
+  });
+  return { format: 'banner-tabs', formatName: 'Ajman University course search', confidence: 'high', sections, warnings: importPagingWarnings(hdr, sections.length, repeated) };
+}
+
 /* One entry per supported university page. To add a university: write a parser that takes the cleaned page text and returns
    { format, formatName, confidence, sections, warnings } (or null when the text is not its layout), then add it here. The picker on the
    Courses tab is built from this list. The best-effort generic reader stays as the fallback for text a chosen parser does not understand. */
 const IMPORT_PROVIDERS = [
   { id: 'sharjah', name: 'Sharjah University', parse: importParseBanner },
+  { id: 'ajman', name: 'Ajman University', parse: importParseAjman },
 ];
 function importProvider(id) { return IMPORT_PROVIDERS.find(p => p.id === id) || IMPORT_PROVIDERS[0]; }
 
@@ -2075,9 +2136,16 @@ function importExtract(raw, providerId) {
   if (String(raw == null ? '' : raw).length > IMPORT_MAX_CHARS) return { ok: false, reason: 'toolong' };
   const text = importClean(raw);
   if (!text.trim()) return { ok: false, reason: 'empty' };
-  let res = importProvider(providerId).parse(text);
-  if (!res || !res.sections.length) res = importParseGeneric(text);
+  const chosen = importProvider(providerId);
+  let res = chosen.parse(text), used = res && res.sections.length ? chosen : null;
+  if (!used) for (const other of IMPORT_PROVIDERS) {   // e.g. Ajman's page pasted while Sharjah is selected
+    if (other === chosen) continue;
+    const r = other.parse(text);
+    if (r && r.sections.length) { res = r; used = other; res.warnings.unshift(`This page looks like ${other.name}\u2019s, so it was read that way.`); break; }
+  }
+  if (!used) res = importParseGeneric(text);
   if (!res || !res.sections.length) return { ok: false, reason: 'none' };
+  res.providerId = used ? used.id : null;
   res.groups = importGroupCourses(res.sections);
   const noInst = res.sections.filter(s => !s.instructor).length;
   if (noInst) res.warnings.push(`${noInst} class${noInst === 1 ? ' has' : 'es have'} no instructor listed (that is fine; they will just have none).`);
@@ -2157,6 +2225,10 @@ function runExtraction() {
   const r = importExtract(p.text, state.importUni);
   p.result = r; p.picked = Object.create(null); p.edits = Object.create(null);
   if (r.ok) r.sections.forEach(s => { p.picked[s.uid] = s.issues.length === 0; });
+  if (r.ok && r.providerId && r.providerId !== state.importUni) {   // the text belonged to another supported university: make the menu say so
+    state.importUni = r.providerId; persistence.set('importUni', r.providerId);
+    const menu = document.getElementById('import-uni'); if (menu) menu.value = r.providerId;
+  }
   renderPasteResult();
 }
 
